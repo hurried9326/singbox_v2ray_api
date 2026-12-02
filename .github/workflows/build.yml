@@ -1,0 +1,216 @@
+name: Build sing-box (V2Ray API)
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已发布的上游稳定版标签，例如 v1.14.6"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sing-box-v2ray-api-stable-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Select stable release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      version: ${{ steps.select.outputs.version }}
+      source_sha: ${{ steps.select.outputs.source_sha }}
+      skip: ${{ steps.select.outputs.skip }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out template
+        uses: actions/checkout@v5
+
+      - name: Select and validate upstream tag
+        id: select
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          die() {
+            echo "::error::$*" >&2
+            exit 1
+          }
+
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$REQUESTED_TAG"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Tag must be a stable vX.Y.Z tag; prerelease tags are not accepted."
+            upstream_release="$(gh api "repos/SagerNet/sing-box/releases/tags/$tag")" || die "Upstream release $tag was not found."
+          else
+            upstream_release="$(gh api repos/SagerNet/sing-box/releases/latest)" || die "Could not read the latest upstream stable release."
+            tag="$(jq -r '.tag_name // empty' <<<"$upstream_release")"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "The latest upstream release tag is not a stable vX.Y.Z tag: $tag"
+          fi
+
+          jq -e --arg tag "$tag" \
+            '.tag_name == $tag and .draft == false and .prerelease == false' \
+            <<<"$upstream_release" >/dev/null \
+            || die "Upstream tag $tag is not a published stable release."
+
+          version="${tag#v}"
+          source_sha="$(gh api "repos/SagerNet/sing-box/commits/$tag" --jq .sha)"
+          [[ "$source_sha" =~ ^[[:xdigit:]]{40,64}$ ]] || die "Could not resolve the upstream commit for $tag."
+
+          release_json="$(mktemp)"
+          trap 'rm -f "$release_json"' EXIT
+          status="$(curl --silent --show-error --location \
+            --output "$release_json" --write-out '%{http_code}' \
+            --header 'Accept: application/vnd.github+json' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'X-GitHub-Api-Version: 2022-11-28' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+
+          skip=false
+          case "$status" in
+            200)
+              if jq -e '.draft == false and .prerelease == false' "$release_json" >/dev/null; then
+                echo "Release $tag is already published in $GITHUB_REPOSITORY; skipping."
+                skip=true
+              else
+                die "A draft or prerelease already uses $tag in $GITHUB_REPOSITORY; resolve it before building."
+              fi
+              ;;
+            404)
+              ;;
+            *)
+              die "Could not check the target repository Release API (HTTP $status)."
+              ;;
+          esac
+
+          if [[ "$skip" == false ]]; then
+            ref_json="$(mktemp)"
+            trap 'rm -f "$release_json" "$ref_json"' EXIT
+            ref_status="$(curl --silent --show-error --location \
+              --output "$ref_json" --write-out '%{http_code}' \
+              --header 'Accept: application/vnd.github+json' \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")"
+            if [[ "$ref_status" == "200" ]]; then
+              die "Tag $tag already exists in $GITHUB_REPOSITORY without a published Release; refusing to reuse it."
+            elif [[ "$ref_status" != "404" ]]; then
+              die "Could not check the target repository tag (HTTP $ref_status)."
+            fi
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "source_sha=$source_sha"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Linux ${{ matrix.arch }}
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Check out template
+        uses: actions/checkout@v5
+
+      - name: Check out upstream sing-box
+        uses: actions/checkout@v5
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ needs.prepare.outputs.tag }}
+          path: sing-box
+          fetch-depth: 1
+
+      - name: Set up Go from upstream go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sing-box/go.mod
+          cache-dependency-path: sing-box/go.sum
+
+      - name: Enable arm64 execution for smoke check
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build, verify tags, and package
+        shell: bash
+        env:
+          UPSTREAM_SOURCE_DIR: sing-box
+        run: |
+          bash scripts/build.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}" "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out template
+        uses: actions/checkout@v5
+
+      - name: Download architecture builds
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release assets and publish
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            archive="sing-box-$VERSION-linux-$arch.tar.gz"
+            checksum="$archive.sha256"
+            [[ -s "dist/$archive" ]] || { echo "::error::Missing $archive"; exit 1; }
+            [[ -s "dist/$checksum" ]] || { echo "::error::Missing $checksum"; exit 1; }
+            (cd dist && sha256sum --check "$checksum")
+          done
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          Automated Linux builds of SagerNet/sing-box **$TAG** with the **with_v2ray_api** build tag.
+
+          Upstream source commit: **$SOURCE_SHA**
+
+          Build tags start with this upstream version's release/DEFAULT_BUILD_TAGS; the workflow adds with_v2ray_api. When the upstream defaults include with_naive_outbound, it also uses with_purego and packages the matching libcronet.so.
+
+          Each archive has an adjacent SHA-256 file.
+          EOF
+
+          gh release create "$TAG" \
+            "dist/sing-box-$VERSION-linux-amd64.tar.gz" \
+            "dist/sing-box-$VERSION-linux-amd64.tar.gz.sha256" \
+            "dist/sing-box-$VERSION-linux-arm64.tar.gz" \
+            "dist/sing-box-$VERSION-linux-arm64.tar.gz.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "sing-box $VERSION (with_v2ray_api)" \
+            --notes-file "$notes"
