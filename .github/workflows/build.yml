@@ -146,11 +146,22 @@ jobs:
         with:
           platforms: arm64
 
+      - name: Install arm64 libc for QEMU smoke check
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libc6-arm64-cross libgcc-s1-arm64-cross
+          test -x /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1
+          test -e /usr/aarch64-linux-gnu/lib/libgcc_s.so.1
+
       - name: Build, verify tags, and package
         shell: bash
         env:
           UPSTREAM_SOURCE_DIR: sing-box
         run: |
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu
+          fi
           bash scripts/build.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}" "$GITHUB_WORKSPACE/dist"
 
       - name: Upload release assets

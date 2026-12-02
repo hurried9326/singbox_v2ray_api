@@ -49,7 +49,7 @@ bash scripts/build.sh 1.14.6 amd64
 bash scripts/build.sh 1.14.6 arm64
 ~~~
 
-脚本会读取上游默认标签和链接器参数，检查 Go 构建信息中的 with_v2ray_api 标签，使用 V2Ray API 冒烟配置运行 sing-box check，并在 dist/ 生成归档及 SHA-256 文件。arm64 的运行检查需要 QEMU/binfmt 支持。
+脚本会读取上游默认标签和链接器参数，检查 Go 构建信息中的 with_v2ray_api 标签，使用 V2Ray API 冒烟配置运行 sing-box check，并在 dist/ 生成归档及 SHA-256 文件。arm64 的运行检查需要 QEMU/binfmt 和 arm64 glibc sysroot；GitHub Actions 会安装 ARM64 glibc/GCC 运行库并设置 QEMU_LD_PREFIX。
 
 ## 上游资料
 

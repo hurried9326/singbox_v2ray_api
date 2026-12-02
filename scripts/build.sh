@@ -86,7 +86,10 @@ if [[ -n "$cronet_commit" ]]; then
   install -m 0644 "$cronet_library" "$stage_dir/libcronet.so"
 fi
 
-bash "$script_dir/validate.sh" "$stage_dir/sing-box" "$version" "$script_dir/v2ray-api-smoke.json"
+(
+  cd "$stage_dir"
+  bash "$script_dir/validate.sh" "$stage_dir/sing-box" "$version" "$script_dir/v2ray-api-smoke.json"
+)
 
 archive_name="sing-box-$version-linux-$arch.tar.gz"
 archive_path="$dist_dir/$archive_name"
