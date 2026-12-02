@@ -117,11 +117,15 @@ jobs:
     name: Build Linux ${{ matrix.arch }}
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Check out template
         uses: actions/checkout@v5
@@ -140,29 +144,23 @@ jobs:
           go-version-file: sing-box/go.mod
           cache-dependency-path: sing-box/go.sum
 
-      - name: Enable arm64 execution for smoke check
-        if: matrix.arch == 'arm64'
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
-
-      - name: Install arm64 libc for QEMU smoke check
-        if: matrix.arch == 'arm64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libc6-arm64-cross libgcc-s1-arm64-cross
-          test -x /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1
-          test -e /usr/aarch64-linux-gnu/lib/libgcc_s.so.1
 
       - name: Build, verify tags, and package
         shell: bash
         env:
           UPSTREAM_SOURCE_DIR: sing-box
+          TARGET_ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu
+          expected_runner_arch=X64
+          if [[ "$TARGET_ARCH" == "arm64" ]]; then
+            expected_runner_arch=ARM64
           fi
-          bash scripts/build.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}" "$GITHUB_WORKSPACE/dist"
+          if [[ "$RUNNER_ARCH" != "$expected_runner_arch" ]]; then
+            echo "::error::Expected $expected_runner_arch runner for $TARGET_ARCH, got $RUNNER_ARCH."
+            exit 1
+          fi
+          bash scripts/build.sh "$VERSION" "$TARGET_ARCH" "$GITHUB_WORKSPACE/dist"
 
       - name: Upload release assets
         uses: actions/upload-artifact@v4
